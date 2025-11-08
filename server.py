@@ -1,11 +1,12 @@
 import os, logging, threading, string, json, time
-from datetime import date, timedelta
+from datetime import date
 from tesserocr import PyTessBaseAPI
 from PIL import Image as PIL_Image
+from pathlib import Path
 
 from flask import Flask, request, render_template, send_from_directory
 
-FILE_SLEEP_INTERVAL = 1
+FILE_SLEEP_INTERVAL = 5
 LOOP_SLEEP_INTERVAL = 10
 
 RESULTS_SHOWN = 12
@@ -18,9 +19,27 @@ page_metadata = {}
 cdom_inverted_index = {}
 onscreen_inverted_index = {}
 irchiver_folder = os.path.join(os.getenv('APPDATA'), 'irchiver')
+irchiver_path = Path(irchiver_folder)
 
 logging.basicConfig(format='%(asctime)s - %(message)s', filename=os.path.join(irchiver_folder, 'server.log'), encoding='utf-8', level=logging.INFO)
 logger = logging.getLogger()
+
+# This function iterate on irchiver folder and return all files.
+def folder_walk(folder):
+	all_files = []
+	for dirpath, dirnames, filenames in os.walk(folder):
+		for filename in filenames:
+			full_path = os.path.join(dirpath, filename)
+			all_files.append(full_path)
+	return all_files
+
+#this function return the file id
+def get_page_id(filepath):
+	global irchiver_path
+	current_path = Path(filepath)
+	pageid = current_path.relative_to(irchiver_path).as_posix().split('.')[:-1]
+	pageid =".".join(pageid)
+	return pageid
 
 def indexer():
 	logging.info('indexer thread started')
@@ -38,18 +57,17 @@ def indexer():
 		global cdom_inverted_index
 		if os.path.exists(cdom_inverted_index_file):
 			cdom_inverted_index = json.load(open(cdom_inverted_index_file, encoding='utf-8'))
-		for filename in os.listdir(irchiver_folder):
-			filepath = os.path.join(irchiver_folder, filename)
+		for filename in folder_walk(irchiver_folder):
 			if filename.endswith(".txt"):
 				url = None
 				screenshotid = None
 				timestamp = None
-				pageid = filename.rsplit('.', 1)[0]
+				pageid = get_page_id(filename)
 				if pageid in page_metadata and page_metadata[pageid]['ocr']:
 					# already loaded, and has been OCRed so the indexing must have finished
 					continue
 				indexed_files += 1
-				for line_number, line in enumerate(open(filepath, encoding="utf-8", errors='ignore')):
+				for line_number, line in enumerate(open(filename, encoding="utf-8", errors='ignore')):
 					line = line.strip()
 					if line_number == 0:
 						url = line
@@ -93,10 +111,9 @@ def indexer():
 		global onscreen_inverted_index
 		if os.path.exists(onscreen_inverted_index_file):
 			onscreen_inverted_index = json.load(open(onscreen_inverted_index_file, encoding='utf-8'))
-		for filename in os.listdir(irchiver_folder):
-			filepath = os.path.join(irchiver_folder, filename)
-			if filename.endswith(".png"):
-				pageid = filename.rsplit('.', 1)[0]
+		for filepath in folder_walk(irchiver_folder):
+			if filepath.endswith(".png"):
+				pageid = get_page_id(filepath)
 				if pageid not in page_metadata or page_metadata[pageid]['ocr']:
 					# either the page isn't indexed yet (so it must have appeared after the indexer was run) or it has already been indexed and OCRed
 					continue
@@ -124,10 +141,9 @@ def indexer():
 		logger.debug('[INDEXER] archiving (converting) .png files to smaller .webp files')
 
 		converted_files = 0
-		for filename in os.listdir(irchiver_folder):
-			filepath = os.path.join(irchiver_folder, filename)
-			if filename.endswith(".png"):
-				pageid = filename.rsplit('.', 1)[0]
+		for filepath in folder_walk(irchiver_folder):
+			if filepath.endswith(".png"):
+				pageid = filepath.rsplit('.', 1)[0]
 				webp_filepath = os.path.join(irchiver_folder, pageid) + '.webp'
 				if os.path.exists(webp_filepath):
 					# already converted
@@ -149,25 +165,32 @@ def indexer():
 		logger.debug('[INDEXER] cleaning up (removing) files from before yesterday')
 
 		removed_files = 0
-		for filename in os.listdir(irchiver_folder):
-			filepath = os.path.join(irchiver_folder, filename)
-			if filename.endswith(".png") or filename.endswith(".txt"):
-				pageid = filename.rsplit('.', 1)[0]
-				yyyymmdd = filename.split('.', 1)[0]
+		for filepath in folder_walk(irchiver_folder):
+			if filepath.endswith(".png") or filepath.endswith(".txt"):
+				current_path = Path(filepath)
+				if not current_path.is_absolute:
+					continue
+				pageid = get_page_id(filepath)
+				yyyymmdd = filepath.split(os.sep)[-2]
 				assert(yyyymmdd.isdigit())
 				# can't remove today's files because irchiver.exe uses the filenames to increment and not collide pageids
 				if date(int(yyyymmdd[:4]), int(yyyymmdd[4:6]), int(yyyymmdd[6:8])) >= date.today():
+					logger.debug('can\'t delete file ' + filepath + ' due to date')
 					continue
 				if pageid not in page_metadata or not page_metadata[pageid]['ocr']:
+					logger.debug('Can\'t delete ' + pageid + 'because i\'ts not ocrd')
 					continue
 				# always remove .txt files if it's in page_metadata and has been OCRed (meaning the indexnig was successful)
 				# but only remove .png files if the .webp exists as well, so it's been OCRed (to get in page_metadata) and been converted to .webp (though not sure if this check is necessary)
-				if filename.endswith(".txt"):
+				if filepath.endswith(".txt"):
+					logger.debug('deleting file ' + filepath)
 					os.remove(filepath)
 					removed_files += 1
-				if filename.endswith(".png"):
+				if filepath.endswith(".png"):
 					webp_filepath = os.path.join(irchiver_folder, pageid) + '.webp'
+					print(webp_filepath)
 					if os.path.exists(webp_filepath):
+						logger.debug('deleting file ' + filepath + ' because it\'s already converted to webp')
 						os.remove(filepath)
 						removed_files += 1
 
